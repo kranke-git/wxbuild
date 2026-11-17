@@ -8,12 +8,11 @@ import pandas          as     pd
 import numpy           as     np
 import copy
 import warnings
-import xarray          as     xr
 from   ioutils         import list_svante_files, read_nth_line
 from   miscutils       import shift_tuple, swapMonthTmy
 from   constants       import epw_colnames, months_labels
 from   dataclasses     import dataclass, replace
-from   cmip6utils      import CalcGlobalDT, getPatternCoefficients, calculateShift
+from   cmip6utils      import CalcGlobalDT, getPatternCoefficients, calculateShift, readPatternCoefficient
 from   pathlib         import Path
 import statsmodels.api as sm
 from   armaUtils       import fitDiurnalCycle, checkResiduals, RegressArma
@@ -185,7 +184,8 @@ class EPWFile:
         
         # We only reach here if file does not exist, so we proceed to create a new future file
         # Instantiate a new EPWFile object for the future data
-        new_data = self.data.copy()
+        leap_day = (self.data['Month'] == 2) & (self.data['Day'] == 29)
+        new_data = self.data.loc[~leap_day].copy()
         
         model_dir = f"{cmipdir}/{model}"
         # Figure out historical period from the file
@@ -195,12 +195,23 @@ class EPWFile:
         deltaTG    = CalcGlobalDT( model_dir, model, member, histperiod, futperiod, futexp )
         for month in np.arange( 0, 12, 1 ) + 1:
             # Figure out the average shift for the futuremonth
-            idxmonth     = self.data.index[ self.data['Month'] == month].tolist() 
-            coefs        = getPatternCoefficients( model_dir, pattern_exp, member, grid, month, {'lat':self.latitude, 'lon':self.longitude + 360 }, verbose = verbose )
-            currentPres  = self.data[ self.data['Month'] == month]['pres'].mean()
-            currentDpt   = self.data[ self.data['Month'] == month]['dpt'].mean()
-            avgShift     = calculateShift( coefs, deltaTG, self.data.iloc[ idxmonth ] )
+            idxmonth     = new_data.index[new_data['Month'] == month]
+            if idxmonth.empty:
+                continue
+            coefs        = getPatternCoefficients( model_dir, pattern_exp, member, grid, month, {'lat':self.latitude, 'lon':self.longitude }, verbose = verbose )
+            avgShift     = calculateShift( coefs, deltaTG, new_data.loc[idxmonth] )
             new_data     = swapMonthTmy( new_data, idxmonth, avgShift, swapYears = np.arange( futperiod[0], futperiod[1] + 1, 1 ) )
+
+        new_data['datetime'] = pd.to_datetime({
+            'year': new_data['Year'], 'month': new_data['Month'],
+            'day': new_data['Day'], 'hour': new_data['Hour'] - 1,
+        }, errors='coerce')
+        new_data['date'] = new_data['datetime'].dt.date
+
+        # Disable leap-day observance while preserving daylight-saving and holiday fields.
+        daylight_fields = self.daylight_string.split(',', 2)
+        daylight_fields[1] = 'No'
+        new_daylight_string = ','.join(daylight_fields)
 
         # Assign new headers for future file
         month_year_pairs = new_data[['Month', 'Year']].drop_duplicates().sort_values(['Month','Year'])
@@ -215,7 +226,7 @@ class EPWFile:
         new_years_range   = ( futperiod[0], futperiod[ -1 ] )
         new_avgYear       = round( ( futperiod[ 0 ] + futperiod[ -1 ] ) / 2 )
         new_instance     = replace( self, data = new_data, file_path = new_filepath, filetype = new_filetype, filename = new_filename, years_in_file = new_years_in_file,
-                        year_range = new_years_range, avgYear = new_avgYear, comment1 = new_comment1, comment2 = new_comment2, source = new_source, _skip_post = True ) 
+                        year_range = new_years_range, avgYear = new_avgYear, daylight_string = new_daylight_string, comment1 = new_comment1, comment2 = new_comment2, source = new_source, _skip_post = True )
         
         # Write out the file if savedir is specified
         if savedir is not None:
@@ -243,7 +254,7 @@ class EPWFile:
         # Open the output file and prepend the first 8 lines
         with open( output_path, 'w' ) as f:
             # Header lines
-            f.write( f"{self.location},{self.long_name},{self.state},{self.country},{self.source},{self.statid},{self.latitude},{self.longitude},{self.timezone},{self.elevation}\n" )
+            f.write( f"LOCATION,{self.long_name},{self.state},{self.country},{self.source},{self.statid},{self.latitude},{self.longitude},{self.timezone},{self.elevation}\n" )
             f.write( f"{self.design_string}\n" )
             f.write( f"{self.extreme_string}\n" )
             f.write( f"{self.ground_string}\n" )
@@ -637,16 +648,14 @@ class epw_collection:
         # Get CMIP6 pattern scaling coefficients for the location and variable
         var_cmip = varMapping[ variable ]
         n4file  = f"{cmipdir}/PatternScalingCoefficients_{var_cmip}_{experiments}_{member}_{grid}_AnnualAverages.nc"
-        if os.path.isfile( n4file ):
-            coefs    = xr.open_dataset( n4file )['slope'].sel(**{'lat':self.files[0].latitude, 'lon':self.files[0].longitude + 360 }, method = 'nearest' ).values
-        else:  
+        if not os.path.isfile( n4file ):
             print( f"Downloading pattern scaling coefficients for {var_cmip} from svante directory..." )
             n4file_url = f"{self.online_directory}/cmip6/{model}/PatternScalingCoefficients_{var_cmip}_{experiments}_{member}_{grid}_AnnualAverages.nc"
             resp       = requests.get( n4file_url )
             resp.raise_for_status()
             with open( n4file, "wb" ) as f:
                 f.write( resp.content )
-            coefs    = xr.open_dataset( n4file )['slope'].sel(**{'lat':self.files[0].latitude, 'lon':self.files[0].longitude + 360 }, method = 'nearest' ).values
+        coefs = readPatternCoefficient( n4file, self.files[0].latitude, self.files[0].longitude )
         # Loop over the years
         print( f"Computing anomalies..." )
         var_anomalies = []

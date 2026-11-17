@@ -6,6 +6,7 @@ from tabnanny import verbose
 import numpy  as np
 import xarray as xr
 from   physicsutils  import dpt2q, q2dpt
+from   constants     import epw_morph_missing
 
 def CalcGlobalDT( cmipdir, model, member, histperiod, futperiod, futexp ):
     """_summary_
@@ -24,29 +25,41 @@ def CalcGlobalDT( cmipdir, model, member, histperiod, futperiod, futexp ):
     Returns:
         _type_: _description_
     """
-    # Figure out deltaTG
-    # If the year is past 2014 for historical, use ssp245
-    if histperiod[ 0 ] > 2014:
-        histfileG    = f"{cmipdir}/ssp245_Concatenated_tas_{model}_{member}_Amon_GlobalAverages_AnnualAverages.nc"
-    else:
-        histfileG    = f"{cmipdir}/historical_Concatenated_tas_{model}_{member}_Amon_GlobalAverages_AnnualAverages.nc"
-    # Future file
-    futfileG     = f"{cmipdir}/{futexp}_Concatenated_tas_{model}_{member}_Amon_GlobalAverages_AnnualAverages.nc"
-    # Extract the tas values for the historical and future periods
-    histVal      = xr.open_dataset( histfileG )['tas'].sel( time = slice( f"{histperiod[0]}-01-01", f"{histperiod[-1]}-12-31" ) ).mean( dim="time" ).values[0,0]
+    def annual_temperatures( experiment, start, end ):
+        path = f"{cmipdir}/{experiment}_Concatenated_tas_{model}_{member}_Amon_GlobalAverages_AnnualAverages.nc"
+        with xr.open_dataset( path ) as dataset:
+            years = dataset.time.dt.year
+            return dataset['tas'].isel( time=(years >= start) & (years <= end) ).load()
+
+    start, end = histperiod[0], histperiod[-1]
+    baseline = []
+    if start <= 2014:
+        baseline.append( annual_temperatures( 'historical', start, min(end, 2014) ) )
+    if end >= 2015:
+        baseline.append( annual_temperatures( 'ssp245', max(start, 2015), end ) )
+    histVal = xr.concat( baseline, dim="time" ).mean( dim="time" ).values[0,0]
     if np.isnan( histVal ):
         raise ValueError(f"Historical data for {model} is not available for the specified period {histperiod}.")
-    futVal       = xr.open_dataset( futfileG )['tas'].sel( time = slice( f"{futperiod[0]}-01-01", f"{futperiod[-1]}-12-31" ) ).mean( dim="time" ).values[0,0]
+    futVal = annual_temperatures( futexp, futperiod[0], futperiod[-1] ).mean( dim="time" ).values[0,0]
     # Calculate the delta global temperature
     deltaTG      = futVal - histVal
     return deltaTG
+
+def readPatternCoefficient( path, lat, lon ):
+    """Read the slope at the nearest latitude and circular longitude."""
+    with xr.open_dataset( path ) as dataset:
+        longitudes = dataset['lon'].values
+        distance = np.abs( (longitudes - lon + 180) % 360 - 180 )
+        # Match xarray's nearest lookup by preferring the larger coordinate on ties.
+        nearest_lon = longitudes[distance == distance.min()].max()
+        return dataset['slope'].sel( lon=nearest_lon ).sel( lat=lat, method='nearest' ).values
 
 def getPatternCoefficients( cmipdir, experiments, realization, grid, month, locCoords, verbose = False ):
     coefs     = {}
     variables       = [ 'tas', 'uas', 'vas', 'ps', 'huss', 'tasmax', 'tasmin', 'hurs' ] 
     for variable in variables:
         n4file  = f"{cmipdir}/PatternScalingCoefficients_{variable}_{experiments}_{realization}_{grid}_M{month}.nc"
-        pscoef  = xr.open_dataset( n4file )['slope'].sel(**locCoords, method = 'nearest' ).values
+        pscoef  = readPatternCoefficient( n4file, **locCoords )
         coefs[ variable ] = pscoef
     # Print the coefficients if verbose is True
     
@@ -75,10 +88,9 @@ def calculateShift( coefs, deltaTG, tmy3M ):
     # diurnal temperature range
     dtasmax    = deltaTG * coefs['tasmax']
     dtasmin    = deltaTG * coefs['tasmin']
-    daily_max  = tmy3M.groupby('date')[ 'dbt' ].max().reset_index()
-    dbtmax_avg = daily_max['dbt'].mean()
-    daily_min  = tmy3M.groupby('date')[ 'dbt' ].min().reset_index()
-    dbtmin_avg = daily_min['dbt'].mean()
-    avgShift[ 'at' ] = ( dtasmax - dtasmin ) / ( dbtmax_avg - dbtmin_avg )
+    dbt = tmy3M['dbt'].replace(epw_morph_missing['dbt'], np.nan)
+    daily = dbt.groupby(tmy3M['date'])
+    daily_range = (daily.max() - daily.min()).mean()
+    avgShift['at'] = (dtasmax - dtasmin) / daily_range if daily_range > 0 else 0
 
     return avgShift

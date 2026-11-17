@@ -1,3 +1,5 @@
 epwdata/
 __pycache__/
 *.epw
+/.venv/
+.DS_Store
