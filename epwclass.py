@@ -22,6 +22,8 @@ from   radiationutils  import morph_radiation, resample_radiation
 
 
 RADIATION_RESAMPLE_COMMENT = "temperature-matched three-day blocks"
+BASELINE_SHORTWAVE_COMMENT = "shortwave=baseline split"
+BASELINE_LONGWAVE_COMMENT = "longwave=baseline plus modeled change"
 MORPH_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd", "wdir")
 PLAUSIBLE_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd")
 RADIATION_FIELDS = ("ghi", "dni", "dhr", "hiri", "skyCover", "skyCoverOp")
@@ -198,6 +200,8 @@ class EPWFile:
         if os.path.exists(new_filepath):
             comment = read_nth_line(new_filepath, 7) or ""
             if (modified_fields(comment) == fields
+                    and (BASELINE_SHORTWAVE_COMMENT in comment) == radiation
+                    and (BASELINE_LONGWAVE_COMMENT in comment) == radiation
                     and (RADIATION_RESAMPLE_COMMENT in comment) == resampled):
                 print(f"Future file {new_filepath} already exists. Returning existing file.")
                 return EPWFile(file_path=new_filepath, filetype=new_filetype, location=self.location)
@@ -227,7 +231,10 @@ class EPWFile:
             new_data     = swapMonthTmy( new_data, idxmonth, avgShift, swapYears = np.arange( futperiod[0], futperiod[1] + 1, 1 ) )
 
         if radiation:
-            morph_radiation(new_data, shortwave_shifts, cloud_shifts, self.latitude, self.longitude, self.timezone)
+            morph_radiation(
+                new_data, shortwave_shifts, cloud_shifts, self.latitude, self.longitude, self.timezone,
+                baseline_weather=self.data.loc[~leap_day],
+            )
 
         new_data['datetime'] = pd.to_datetime({
             'year': new_data['Year'], 'month': new_data['Month'],
@@ -247,6 +254,8 @@ class EPWFile:
         new_comment1     = f'COMMENTS 1,"BC3 emulator - #years=[{num_years}] Period of Record={futperiod[0]}-{futperiod[-1]}; ' + "; ".join(month_strs) + '"'
         new_comment2     = f'COMMENTS 2,"{new_filetype.upper()} processed with BC3 Emulator v1.0 -- pgiani@mit.edu for more info; model={model}; scenario={futexp}"'
         new_comment2 = new_comment2[:-1] + f'; modified={",".join(fields)}"'
+        if radiation:
+            new_comment2 = new_comment2[:-1] + f'; {BASELINE_SHORTWAVE_COMMENT}; {BASELINE_LONGWAVE_COMMENT}"'
         if resampled:
             new_comment2 = new_comment2[:-1] + f'; {RADIATION_RESAMPLE_COMMENT}"'
         new_source       = f'BC3Emulator_{model}_{member}_{futexp}_{futyear}'

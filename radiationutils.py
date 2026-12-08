@@ -39,26 +39,42 @@ def solar_geometry(data, latitude, longitude, timezone):
     return dates, hour, solar_time, altitude, projection, extraterrestrial, horizontal
 
 
-def morph_radiation(data, shortwave_shifts, cloud_shifts, latitude, longitude, timezone):
+def morph_radiation(data, shortwave_shifts, cloud_shifts, latitude, longitude, timezone, baseline_weather=None):
     """Apply monthly CMIP6 deltas to an hourly EPW after temperature morphing.
 
     Shortwave deltas are in W/m² and cloud deltas in percentage points.
     EPW radiation is in Wh/m² over the hour ending at the recorded hour.
+    When supplied, baseline_weather contains the unmorphed rows on the same index.
     """
+    month = data['Month']
+    fields = ['ghi', 'dni', 'dhr']
+    original = data[fields].where(data[fields].ge(0) & data[fields].lt(9999))
+    baseline = original['ghi'].groupby(month).transform('mean')
+    target = (baseline + month.map(shortwave_shifts)).clip(lower=0)
+    # Scale all three components together to preserve the baseline split.
+    # Months without a usable GHI profile have no basis for a scaling factor.
+    factor = (target / baseline.where(baseline > 0)).fillna(1)
+    shortwave = original.mul(factor, axis=0)
+    needs_split = original['ghi'].notna() & original[['dni', 'dhr']].isna().any(axis=1)
+    if needs_split.any():
+        dni, diffuse = decompose_shortwave(shortwave['ghi'], data, latitude, longitude, timezone)
+        shortwave.loc[needs_split, 'dni'] = dni.loc[needs_split]
+        shortwave.loc[needs_split, 'dhr'] = diffuse.loc[needs_split]
+    data[fields] = shortwave.round().fillna(9999)
+
+    cloud_delta = month.map(cloud_shifts) / 10
+    for column in ('skyCover', 'skyCoverOp'):
+        cover = data[column]
+        data[column] = (cover + cloud_delta).clip(0, 10).round().where(cover.between(0, 10), cover)
+
+    recalculate_infrared(data, baseline_weather)
+
+
+def decompose_shortwave(ghi, data, latitude, longitude, timezone):
+    """Estimate both shortwave components when the baseline split is missing."""
     dates, hour, solar_time, altitude, projection, extraterrestrial, horizontal = solar_geometry(
         data, latitude, longitude, timezone
     )
-
-    # Apply the shift to the all-hour monthly mean by scaling its hourly profile.
-    # A zero daylight profile (e.g. polar night) has no profile to scale.
-    month = data['Month']
-    original_ghi = data['ghi'].where(data['ghi'].between(0, 9999, inclusive='left'))
-    profile = original_ghi.where(projection > 0, 0).where(original_ghi.notna())
-    baseline = original_ghi.groupby(month).transform('mean')
-    profile_mean = profile.groupby(month).transform('mean')
-    target = (baseline + month.map(shortwave_shifts)).clip(lower=0)
-    factor = (target / profile_mean.where(profile_mean > 0)).fillna(0)
-    ghi = profile * factor
 
     # Ridley, Boland & Lauret (2010) diffuse fraction model (FWG ref. 44).
     clearness = (ghi / horizontal.where(horizontal > 0)).clip(0, 1)
@@ -70,29 +86,35 @@ def morph_radiation(data, shortwave_shifts, cloud_shifts, latitude, longitude, t
     predictors = -5.38 + 6.63 * clearness + 0.006 * solar_time - 0.007 * altitude + 1.75 * daily + 1.31 * persistence
     diffuse_fraction = 1 / (1 + np.exp(predictors))
     dni = (ghi * (1 - diffuse_fraction) / projection.where(projection > 0)).clip(upper=extraterrestrial)
-    dni = dni.where(ghi > 0, 0).where(ghi.notna())
+    dni = dni.where((ghi > 0) & (projection > 0), 0).where(ghi.notna())
     diffuse = ghi - dni * projection
-    for column, values in {'ghi': ghi, 'dni': dni, 'dhr': diffuse}.items():
-        data[column] = values.round().fillna(9999)
-
-    cloud_delta = month.map(cloud_shifts) / 10
-    for column in ('skyCover', 'skyCoverOp'):
-        cover = data[column]
-        data[column] = (cover + cloud_delta).clip(0, 10).round().where(cover.between(0, 10), cover)
-
-    recalculate_infrared(data)
+    return dni, diffuse
 
 
-def recalculate_infrared(data):
-    """Update horizontal infrared using temperature, dew point and opaque sky cover."""
+def estimate_infrared(data):
+    """Estimate horizontal infrared from temperature, dew point and opaque sky cover."""
     # Clark–Allen clear-sky emissivity with Walton's opaque cloud correction.
     dry_bulb = data['dbt'].replace(epw_morph_missing['dbt'], np.nan) + 273.15
     dew_point = data['dpt'].replace(epw_morph_missing['dpt'], np.nan) + 273.15
     opaque = data['skyCoverOp'].where(data['skyCoverOp'].between(0, 10))
     clear_emissivity = 0.787 + 0.764 * np.log(dew_point.where(dew_point > 0) / 273.15)
     emissivity = clear_emissivity * (1 + 0.0224 * opaque - 0.0035 * opaque**2 + 0.00028 * opaque**3)
-    infrared = 5.6697e-8 * emissivity * dry_bulb.where(dry_bulb > 0)**4
-    data['hiri'] = infrared.round().fillna(data['hiri'])
+    return 5.6697e-8 * emissivity * dry_bulb.where(dry_bulb > 0)**4
+
+
+def recalculate_infrared(data, baseline_weather=None):
+    """Apply a modeled change to baseline HIRI when available."""
+    future = estimate_infrared(data)
+    if baseline_weather is None:
+        data['hiri'] = future.round().fillna(data['hiri'])
+        return
+
+    baseline_hiri = baseline_weather['hiri'].where(baseline_weather['hiri'].between(0, 9999, inclusive='left'))
+    change = future - estimate_infrared(baseline_weather)
+    anchored = (baseline_hiri + change).clip(lower=0).round()
+    # Keep valid baseline values when there is no change or no usable delta.
+    anchored = anchored.where(change.notna() & change.ne(0), baseline_hiri)
+    data['hiri'] = anchored.where(baseline_hiri.notna(), future.round()).fillna(9999)
 
 
 def resample_radiation(data, baseline, historical, rng, latitude, longitude, timezone):
