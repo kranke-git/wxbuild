@@ -14,9 +14,24 @@ from   constants       import epw_colnames, months_labels
 from   dataclasses     import dataclass, replace
 from   cmip6utils      import CalcGlobalDT, getPatternCoefficients, calculateShift, readPatternCoefficient
 from   pathlib         import Path
+from   typing          import Optional
 import statsmodels.api as sm
 from   armaUtils       import fitDiurnalCycle, checkResiduals, RegressArma
 from   physicsutils    import rh_t2dpt
+from   radiationutils  import morph_radiation, resample_radiation
+
+
+RADIATION_RESAMPLE_COMMENT = "temperature-matched three-day blocks"
+MORPH_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd", "wdir")
+PLAUSIBLE_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd")
+RADIATION_FIELDS = ("ghi", "dni", "dhr", "hiri", "skyCover", "skyCoverOp")
+RESAMPLED_FIELDS = RADIATION_FIELDS + ("ghiL", "dniL", "dhrL", "zL")
+
+
+def modified_fields(comment):
+    """Read the list of weather fields processed by the EPW generator."""
+    _, _, fields = (comment or "").partition("; modified=")
+    return tuple(fields.split(";", 1)[0].rstrip('"').split(",")) if fields else ()
 
 
 @dataclass
@@ -153,8 +168,8 @@ class EPWFile:
         """
         Method to generate a future file from the available present-day files.
         This is non-destructive; it returns a new EPWFile instance with the future data.
-        Parameters
-        ----------
+        Set params['morph_radiation'] = True to morph radiation and cloud cover
+        using monthly rsds and clt pattern coefficients in the model directory.
         """
         
         # Unpack the parameters
@@ -164,12 +179,15 @@ class EPWFile:
         futexp      = params.get( 'futexp', 'ssp245' )
         pattern_exp = params.get( 'pattern_exp', 'ssp126-ssp245-ssp370-ssp585' )
         grid        = params.get( 'grid', 'r180x90' )
+        radiation   = params.get( 'morph_radiation', False )
         
         # New attributes for future file
         seed_value        = self.seed if hasattr( self, 'seed' ) else None
         seed_string       = f"_seed{seed_value}" if seed_value is not None else ""
         new_filetype      = f"f{self.filetype}"
-        new_filename      = f"{self.location}_{new_filetype}_{futyear}_{futexp}_{model}{seed_string}.epw"
+        resampled = RADIATION_RESAMPLE_COMMENT in (self.comment2 or "")
+        fields = MORPH_WEATHER_FIELDS + (RADIATION_FIELDS if radiation else ())
+        new_filename = f"{self.location}_{new_filetype}_{futyear}_{futexp}_{model}{seed_string}.epw"
         
         # Set the new filepath
         if savedir is not None:
@@ -177,12 +195,13 @@ class EPWFile:
         else:
             new_filepath = os.path.join( os.path.dirname( self.file_path ), new_filename )
 
-        # If file already exists, return the existing file instead of creating a new one
-        if os.path.exists( new_filepath ):
-            print( f"Future file {new_filepath} already exists. Returning existing file." )
-            return EPWFile( file_path = new_filepath, filetype = new_filetype, location = self.location, _skip_post = False )
-        
-        # We only reach here if file does not exist, so we proceed to create a new future file
+        if os.path.exists(new_filepath):
+            comment = read_nth_line(new_filepath, 7) or ""
+            if (modified_fields(comment) == fields
+                    and (RADIATION_RESAMPLE_COMMENT in comment) == resampled):
+                print(f"Future file {new_filepath} already exists. Returning existing file.")
+                return EPWFile(file_path=new_filepath, filetype=new_filetype, location=self.location)
+
         # Instantiate a new EPWFile object for the future data
         leap_day = (self.data['Month'] == 2) & (self.data['Day'] == 29)
         new_data = self.data.loc[~leap_day].copy()
@@ -193,14 +212,22 @@ class EPWFile:
         # Calculate global DT with the specified future year and the years in file
         futperiod  = shift_tuple( self.year_range, futyear )
         deltaTG    = CalcGlobalDT( model_dir, model, member, histperiod, futperiod, futexp )
+        shortwave_shifts = {}
+        cloud_shifts = {}
         for month in np.arange( 0, 12, 1 ) + 1:
             # Figure out the average shift for the futuremonth
             idxmonth     = new_data.index[new_data['Month'] == month]
             if idxmonth.empty:
                 continue
-            coefs        = getPatternCoefficients( model_dir, pattern_exp, member, grid, month, {'lat':self.latitude, 'lon':self.longitude }, verbose = verbose )
+            coefs        = getPatternCoefficients( model_dir, pattern_exp, member, grid, month, {'lat':self.latitude, 'lon':self.longitude }, verbose = verbose, morph_radiation = radiation )
+            if radiation:
+                shortwave_shifts[month] = float(coefs['rsds']) * deltaTG
+                cloud_shifts[month] = float(coefs['clt']) * deltaTG
             avgShift     = calculateShift( coefs, deltaTG, new_data.loc[idxmonth] )
             new_data     = swapMonthTmy( new_data, idxmonth, avgShift, swapYears = np.arange( futperiod[0], futperiod[1] + 1, 1 ) )
+
+        if radiation:
+            morph_radiation(new_data, shortwave_shifts, cloud_shifts, self.latitude, self.longitude, self.timezone)
 
         new_data['datetime'] = pd.to_datetime({
             'year': new_data['Year'], 'month': new_data['Month'],
@@ -218,7 +245,10 @@ class EPWFile:
         num_years        = futperiod[-1] - futperiod[0] + 1
         month_strs       = [f"{months_labels[row.Month-1]}={row.Year}" for row in month_year_pairs.itertuples(index=False)]
         new_comment1     = f'COMMENTS 1,"BC3 emulator - #years=[{num_years}] Period of Record={futperiod[0]}-{futperiod[-1]}; ' + "; ".join(month_strs) + '"'
-        new_comment2     = f'COMMENTS 2,"{new_filetype.upper()} processed with BC3 Emulator -- pgiani@mit.edu for more info; model={model}; scenario={futexp}"'
+        new_comment2     = f'COMMENTS 2,"{new_filetype.upper()} processed with BC3 Emulator v1.0 -- pgiani@mit.edu for more info; model={model}; scenario={futexp}"'
+        new_comment2 = new_comment2[:-1] + f'; modified={",".join(fields)}"'
+        if resampled:
+            new_comment2 = new_comment2[:-1] + f'; {RADIATION_RESAMPLE_COMMENT}"'
         new_source       = f'BC3Emulator_{model}_{member}_{futexp}_{futyear}'
 
         # Return a new EPWFile instance with the modified data (Replace skips the post_init method)
@@ -378,12 +408,15 @@ class EPWFile:
             self.arma_values = results
             return results
     
-    def generatePlausible( self, seed = 1666, write_flag = False ):
+    def generatePlausible( self, seed = 1666, write_flag = False, radiation_sources = None ):
         """
         Method to generate a plausible future EPWFile based on the learned ARMA models.
         This method uses the fitted ARMA models to simulate future weather data.
         seed: int, optional
             Random seed for reproducibility (default: 1666).
+        radiation_sources : iterable of EPWFile, optional
+            Historical AMYs from the same location and time zone. Pass an empty
+            iterable to resample radiation from the source TMY only.
         Returns
         -------
         EPWFile
@@ -392,14 +425,19 @@ class EPWFile:
         
         # Get new filename and file path for the plausible future file
         p            = Path(self.filename)
+        resampled = radiation_sources is not None
+        fields = PLAUSIBLE_WEATHER_FIELDS + (RESAMPLED_FIELDS if resampled else ())
         new_filename = f"{p.stem}_plausible_seed{seed}{p.suffix}"
         new_filetype = f"p{self.filetype}"
         new_filepath = os.path.join( os.path.dirname( self.file_path ), new_filename ).replace( self.filetype, new_filetype )
         
-        # Check if file already exists; if so, return the existing file instead of generating a new one
-        if os.path.exists( new_filepath ):
-            print( f"Plausible file {new_filepath} with seed {seed} already exists. Returning existing file." )
-            return EPWFile( file_path = new_filepath, filetype = new_filetype, location = self.location, _skip_post = False )
+        if os.path.exists(new_filepath):
+            comment = read_nth_line(new_filepath, 7) or ""
+            cached_fields = modified_fields(comment)
+            if ((not cached_fields or cached_fields == fields)
+                    and (RADIATION_RESAMPLE_COMMENT in comment) == resampled):
+                print(f"Plausible file {new_filepath} with seed {seed} already exists. Returning existing file.")
+                return EPWFile(file_path=new_filepath, filetype=new_filetype, location=self.location)
         
         # Check if ARMA models are fitted; if not, fit them
         if self.arma_values is None:
@@ -448,11 +486,24 @@ class EPWFile:
             min_wind = 0
             new_epw.data.loc[ month_mask, 'wspd' ] = new_epw.data.loc[ month_mask, 'wspd' ].clip( lower = min_wind, upper = max_wind )
         
+        if resampled:
+            sources = sorted(radiation_sources, key=lambda source: source.file_path)
+            if any(source.location != self.location or source.timezone != self.timezone for source in sources):
+                raise ValueError("Radiation donors must have the same location and time zone as the source TMY")
+            radiation_rng = np.random.default_rng([seed, 1])
+            resample_radiation(
+                new_epw.data, self.data, [source.data for source in sources],
+                radiation_rng, self.latitude, self.longitude, self.timezone,
+            )
+
         # Change some attributes in the new_epw instance to reflect that it is a generated plausible future file
         new_epw.file_path = new_filepath
         new_epw.filetype  = new_filetype
         new_epw.filename  = new_filename
-        new_epw.comment2  = f'COMMENTS 2," PLAUSIBLE (seed={seed}) {new_epw.filetype.upper()} file generated with BC3 Emulator (i.e., not real measurements) -- pgiani@mit.edu for more info"'
+        new_epw.comment2  = f'COMMENTS 2," PLAUSIBLE (seed={seed}) {new_epw.filetype.upper()} file generated with BC3 Emulator v1.0 (i.e., not real measurements) -- pgiani@mit.edu for more info"'
+        new_epw.comment2 = new_epw.comment2[:-1] + f'; modified={",".join(fields)}"'
+        if resampled:
+            new_epw.comment2 = new_epw.comment2[:-1] + f'; {RADIATION_RESAMPLE_COMMENT}"'
         new_epw.seed      = seed
         # Write if requested
         if write_flag is True:
@@ -461,7 +512,7 @@ class EPWFile:
         return new_epw
 
 class epw_collection:
-    def __init__(self, filetype: str, location: str, data_directory: str = "./epwdata", search_online: bool = True ):
+    def __init__(self, filetype: str, location: str, data_directory: str = "./epwdata", search_online: bool = True, morph_radiation: Optional[bool] = None, resampled_radiation: Optional[bool] = None ):
         """
         Parameters
         ----------
@@ -473,6 +524,10 @@ class epw_collection:
             Base directory for data files (default: './epwdata/')
         search_online : bool, optional
             Whether to search online for files (default: True)
+        morph_radiation : bool, optional
+            Select radiation-morphed files when loading a future collection.
+        resampled_radiation : bool, optional
+            Select files with resampled radiation in plausible collections.
         """
         
         self.obj_type         = filetype
@@ -481,9 +536,9 @@ class epw_collection:
         self.online_directory = 'https://svante.mit.edu/~pgiani/wxbuild_data'  
         # Make sure local directory exists
         os.makedirs( f"{self.data_directory}/{self.location}/{self.obj_type}", exist_ok = True )
-        # Search files from local directory first; look online if not found locally and search_online is True
-        self.files = os.listdir( f"{self.data_directory}/{self.location}/{self.obj_type}" )
-        
+        # Search files from local directory first; look online if not found locally.
+        self.files = os.listdir(f"{self.data_directory}/{self.location}/{self.obj_type}")
+
         if self.files == []:
             print( f"No local files found for {self.location}/{self.obj_type}.")
             if search_online is True:
@@ -505,11 +560,21 @@ class epw_collection:
                             f.write( resp.content )
                             
         # Count the files after both operations; if none found even online, raise error
-        self.Nfiles   = len( self.files )
         if self.files == []:
             raise ValueError(f"No {self.obj_type} files found in the specified directory.")
         else:
             self.files = self.read_all_files()
+        if morph_radiation is not None and filetype.startswith('f'):
+            self.files = [
+                file for file in self.files
+                if ('ghi' in modified_fields(file.comment2)) == morph_radiation
+            ]
+        if resampled_radiation is not None and filetype in ('ptmy', 'pamy', 'fptmy', 'fpamy'):
+            self.files = [
+                file for file in self.files
+                if (RADIATION_RESAMPLE_COMMENT in (file.comment2 or "")) == resampled_radiation
+            ]
+        self.Nfiles = len(self.files)
         # Set amy_years if filetype is 'amy'
         if self.obj_type == 'amy':
             self.amy_years = [ file.avgYear for file in self.files ]
@@ -564,7 +629,7 @@ class epw_collection:
         Parameters
         ----------
         params : dict
-            Dictionary containing parameters for future shift (model, member, futyear, futexp, pattern_exp, grid)
+            Parameters for future shift (model, member, futyear, futexp, pattern_exp, grid, morph_radiation)
         saveFlag : bool, optional
             Whether to save the modified files (default: False)
         """

@@ -1,7 +1,7 @@
 # kranke - January 2026
 # Script to define a set of CMIP6-related utilities
 
-from tabnanny import verbose
+from pathlib import Path
 
 import numpy  as np
 import xarray as xr
@@ -54,12 +54,18 @@ def readPatternCoefficient( path, lat, lon ):
         nearest_lon = longitudes[distance == distance.min()].max()
         return dataset['slope'].sel( lon=nearest_lon ).sel( lat=lat, method='nearest' ).values
 
-def getPatternCoefficients( cmipdir, experiments, realization, grid, month, locCoords, verbose = False ):
+def getPatternCoefficients( cmipdir, experiments, realization, grid, month, locCoords, verbose = False, morph_radiation = False ):
     coefs     = {}
     variables       = [ 'tas', 'uas', 'vas', 'ps', 'huss', 'tasmax', 'tasmin', 'hurs' ] 
+    if morph_radiation:
+        variables += ['rsds', 'clt']
     for variable in variables:
         n4file  = f"{cmipdir}/PatternScalingCoefficients_{variable}_{experiments}_{realization}_{grid}_M{month}.nc"
+        if variable in ('rsds', 'clt') and not Path(n4file).is_file():
+            raise FileNotFoundError(f"Radiation morphing requires the CMIP6 coefficient file {n4file}")
         pscoef  = readPatternCoefficient( n4file, **locCoords )
+        if variable in ('rsds', 'clt') and not np.isfinite(pscoef).all():
+            raise ValueError(f"Invalid local {variable} coefficient in {n4file}")
         coefs[ variable ] = pscoef
     # Print the coefficients if verbose is True
     

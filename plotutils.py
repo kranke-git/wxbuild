@@ -6,19 +6,19 @@ from   epwclass          import epw_collection
 import os
 import numpy             as np
 
-def plotTrackDirect_comparison( location, variables, filetype = 'tmy', models = ['CanESM5', 'INM-CM4-8', 'MPI-ESM1-2-LR'], ssps = [ 'ssp126', 'ssp585' ] ):
+def plotTrackDirect_comparison( location, variables, filetype = 'tmy', models = ['CanESM5', 'INM-CM4-8', 'MPI-ESM1-2-LR'], ssps = [ 'ssp126', 'ssp585' ], morph_radiation = None ):
 
     # Track 0: Morph current tmy into the future (direct shift)
     current_tmy_collection = epw_collection( filetype = filetype, location = location )
     current_tmy            = current_tmy_collection.files[0]
-    future_tmy_collection  = epw_collection( filetype = f'f{filetype}', location = location )
+    future_tmy_collection  = epw_collection( filetype = f'f{filetype}', location = location, morph_radiation = morph_radiation )
     alpha                  = 0.5
     
     # Color map for models, linestyle map for scenarios
     model_colors = {'CanESM5': '#1f77b4', 'INM-CM4-8': '#ff7f0e', 'MPI-ESM1-2-LR': '#2ca02c'}
     ssp_linestyles = {'ssp126': '-', 'ssp245': '--', 'ssp370': '-.', 'ssp585': ':'}
 
-    fig, axes = plt.subplots(6, 2, figsize=(14, 12))
+    fig, axes = plt.subplots(len(variables), 2, figsize=(14, 2 * len(variables)), squeeze=False)
 
     for i, var in enumerate(variables):
         
@@ -76,7 +76,7 @@ def plotTrackDirect_comparison( location, variables, filetype = 'tmy', models = 
     plt.show()
 
 
-def plot_amy_famy_collections( location, variables = ['dbt', 'dpt', 'rh', 'pres', 'wspd', 'wdir'], filetype = 'amy', models = ['CanESM5'], scenarios = ['ssp585'], N = None ):
+def plot_amy_famy_collections( location, variables = ['dbt', 'dpt', 'rh', 'pres', 'wspd', 'wdir'], filetype = 'amy', models = ['CanESM5'], scenarios = ['ssp585'], N = None, morph_radiation = None, resampled_radiation = None ):
     """
     Function to plot the AMY and FAMY collections for all locations.
     This is basically a proxy for track3
@@ -86,9 +86,9 @@ def plot_amy_famy_collections( location, variables = ['dbt', 'dpt', 'rh', 'pres'
     model_colors = {'CanESM5': '#1f77b4', 'INM-CM4-8': '#ff7f0e', 'MPI-ESM1-2-LR': '#2ca02c'}
     ssp_linestyles = {'ssp126': '-', 'ssp245': '--', 'ssp370': '-.', 'ssp585': ':'}
 
-    fig, axes = plt.subplots(6, 2, figsize=(14, 12))
-    amy_collection = epw_collection( filetype = filetype, location = location )
-    famy_collection = epw_collection( filetype = f"f{filetype}", location = location )
+    fig, axes = plt.subplots(len(variables), 2, figsize=(14, 2 * len(variables)), squeeze=False)
+    amy_collection = epw_collection( filetype = filetype, location = location, resampled_radiation = resampled_radiation )
+    famy_collection = epw_collection( filetype = f"f{filetype}", location = location, morph_radiation = morph_radiation, resampled_radiation = resampled_radiation )
     if N is None:
         # Plot everything
         Namy  = len( amy_collection.files )
@@ -154,7 +154,7 @@ def plot_amy_famy_collections( location, variables = ['dbt', 'dpt', 'rh', 'pres'
     plt.savefig(f'{outdir}/track{track_no}_allVariables_comparison.png', dpi=150)
     plt.show()
     
-def compare_amys_ptmys( location, variables, N = 5 ):
+def compare_amys_ptmys( location, variables, N = 5, resampled_radiation = None ):
     
     """
     Function to compare the AMY and PTMY collections for a given location.
@@ -162,7 +162,7 @@ def compare_amys_ptmys( location, variables, N = 5 ):
     
     fig, axes       = plt.subplots(6, 2, figsize=(14, 12))
     amy_collection  = epw_collection( filetype = 'amy',  location = location )
-    ptmy_collection = epw_collection( filetype = 'ptmy', location = location )
+    ptmy_collection = epw_collection( filetype = 'ptmy', location = location, resampled_radiation = resampled_radiation )
     
     if N is None:
         # Plot everything
