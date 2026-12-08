@@ -24,6 +24,7 @@ from   radiationutils  import morph_radiation, resample_radiation
 RADIATION_RESAMPLE_COMMENT = "temperature-matched three-day blocks"
 BASELINE_SHORTWAVE_COMMENT = "shortwave=baseline split"
 BASELINE_LONGWAVE_COMMENT = "longwave=baseline plus modeled change"
+CLOUD_SCALING_COMMENT = "cloud cover=baseline opaque share"
 MORPH_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd", "wdir")
 PLAUSIBLE_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd")
 RADIATION_FIELDS = ("ghi", "dni", "dhr", "hiri", "skyCover", "skyCoverOp")
@@ -202,6 +203,7 @@ class EPWFile:
             if (modified_fields(comment) == fields
                     and (BASELINE_SHORTWAVE_COMMENT in comment) == radiation
                     and (BASELINE_LONGWAVE_COMMENT in comment) == radiation
+                    and (CLOUD_SCALING_COMMENT in comment) == radiation
                     and (RADIATION_RESAMPLE_COMMENT in comment) == resampled):
                 print(f"Future file {new_filepath} already exists. Returning existing file.")
                 return EPWFile(file_path=new_filepath, filetype=new_filetype, location=self.location)
@@ -256,6 +258,7 @@ class EPWFile:
         new_comment2 = new_comment2[:-1] + f'; modified={",".join(fields)}"'
         if radiation:
             new_comment2 = new_comment2[:-1] + f'; {BASELINE_SHORTWAVE_COMMENT}; {BASELINE_LONGWAVE_COMMENT}"'
+            new_comment2 = new_comment2[:-1] + f'; {CLOUD_SCALING_COMMENT}"'
         if resampled:
             new_comment2 = new_comment2[:-1] + f'; {RADIATION_RESAMPLE_COMMENT}"'
         new_source       = f'BC3Emulator_{model}_{member}_{futexp}_{futyear}'

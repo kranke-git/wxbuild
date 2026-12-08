@@ -63,9 +63,15 @@ def morph_radiation(data, shortwave_shifts, cloud_shifts, latitude, longitude, t
     data[fields] = shortwave.round().fillna(9999)
 
     cloud_delta = month.map(cloud_shifts) / 10
-    for column in ('skyCover', 'skyCoverOp'):
-        cover = data[column]
-        data[column] = (cover + cloud_delta).clip(0, 10).round().where(cover.between(0, 10), cover)
+    total = data['skyCover']
+    opaque = data['skyCoverOp']
+    valid_total = total.between(0, 10) & cloud_delta.notna()
+    # Match Java's nearest-integer rounding, with ties rounded upward.
+    future_total = np.floor((total + cloud_delta).clip(0, 10) + 0.5)
+    opaque_share = (opaque / total.where(total > 0)).where(total.ne(0), 0.5)
+    future_opaque = np.floor(future_total * opaque_share + 0.5).clip(0, future_total)
+    data['skyCover'] = future_total.where(valid_total, total)
+    data['skyCoverOp'] = future_opaque.where(valid_total & opaque.between(0, 10), opaque)
 
     recalculate_infrared(data, baseline_weather)
 
