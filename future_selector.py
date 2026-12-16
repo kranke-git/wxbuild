@@ -38,7 +38,6 @@ def show_generate_all_futures(
     target_globals: Optional[Dict[str, Any]] = None,
     model: str = "CanESM5",
     scenarios: Sequence[Tuple[str, str]] = tuple(DEFAULT_SCENARIOS),
-    # "from now until 2100" -> defaults chosen for performance + practicality
     start_year: int = 2030,
     end_year: int = 2100,
     step_years: int = 5,
@@ -50,7 +49,7 @@ def show_generate_all_futures(
     Parameters
     ----------
     current_amys:
-        wxbuild AMY collection (must support .with_futureShifts).
+        wxbuild AMY collection (must support .with_futureShifts and .max_future_year).
         If None, will read from target_globals['current_amys'].
     target_globals:
         Notebook globals() so results can be written back.
@@ -59,7 +58,7 @@ def show_generate_all_futures(
     scenarios:
         List of tuples (label, scenario_code) e.g., ("SSP5-8.5", "ssp585").
     start_year, end_year, step_years:
-        Year range for future shifts.
+        Year range for future shifts, limited to complete AMY windows.
     saveflag:
         Whether to persist generated EPWs to disk (wxbuild behavior).
     width:
@@ -80,15 +79,17 @@ def show_generate_all_futures(
             )
         current_amys = target_globals["current_amys"]
 
-    years = list(range(int(start_year), int(end_year) + 1, int(step_years)))
+    maximum = current_amys.max_future_year
+    years = [year for year in range(int(start_year), int(end_year) + 1, int(step_years))
+             if year <= maximum]
     if not years:
-        raise ValueError("No years to generate. Check start_year/end_year/step_years.")
+        raise ValueError(f"No years to generate. Check the range and step. Latest valid center year is {maximum}.")
 
     # --- UI ---
     title = widgets.HTML(
         value=(
             "<b>Generate all futures</b><br>"
-            f"Years: {years[0]}–{years[-1]} (step {step_years}) · Model: {model}"
+            f"Years: {years[0]}–{years[-1]} (step {step_years}) · Latest valid center: {maximum} · Model: {model}"
         )
     )
 

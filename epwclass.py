@@ -21,6 +21,7 @@ from   physicsutils    import rh_t2dpt
 from   radiationutils  import morph_radiation, resample_radiation
 
 
+CMIP6_END_YEAR = 2100
 RADIATION_RESAMPLE_COMMENT = "temperature-matched three-day blocks"
 BASELINE_SHORTWAVE_COMMENT = "shortwave=baseline split"
 BASELINE_LONGWAVE_COMMENT = "longwave=baseline plus modeled change"
@@ -29,6 +30,14 @@ MORPH_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd", "wdir")
 PLAUSIBLE_WEATHER_FIELDS = ("dbt", "dpt", "rh", "pres", "wspd")
 RADIATION_FIELDS = ("ghi", "dni", "dhr", "hiri", "skyCover", "skyCoverOp")
 RESAMPLED_FIELDS = RADIATION_FIELDS + ("ghiL", "dniL", "dhrL", "zL")
+
+
+def validate_future_year(year, maximum):
+    if year > maximum:
+        raise ValueError(
+            f"Requested futyear={year} exceeds the latest valid center year {maximum}. "
+            f"The full averaging window must end by {CMIP6_END_YEAR}."
+        )
 
 
 def modified_fields(comment):
@@ -167,6 +176,11 @@ class EPWFile:
             f")"
         )
         
+    @property
+    def max_future_year(self):
+        """Latest center whose full shifted period fits within CMIP6 coverage."""
+        return CMIP6_END_YEAR - shift_tuple(self.year_range, 0)[1]
+
     def with_futureShift( self, cmipdir, params, savedir = None, verbose = False ):
         """
         Method to generate a future file from the available present-day files.
@@ -184,6 +198,8 @@ class EPWFile:
         grid        = params.get( 'grid', 'r180x90' )
         radiation   = params.get( 'morph_radiation', False )
         
+        validate_future_year(futyear, self.max_future_year)
+
         # New attributes for future file
         seed_value        = self.seed if hasattr( self, 'seed' ) else None
         seed_string       = f"_seed{seed_value}" if seed_value is not None else ""
@@ -635,6 +651,19 @@ class epw_collection:
                 with open( local_path, "wb" ) as f:
                     f.write( resp.content )
 
+    def _future_offsets(self):
+        """Keep each AMY's offset from the rounded collection mean."""
+        if self.obj_type == 'amy':
+            center = round(sum(self.amy_years) / len(self.amy_years))
+            return [file.avgYear - center for file in self.files]
+        return [0] * len(self.files)
+
+    @property
+    def max_future_year(self):
+        """Latest requested center that leaves every file's window intact."""
+        return min(file.max_future_year - offset
+                   for file, offset in zip(self.files, self._future_offsets()))
+
     def with_futureShifts( self, params: dict, saveflag: bool = False ):
         """
         Method to generate future shifted files for all EPWFile instances in the collection.
@@ -646,6 +675,11 @@ class epw_collection:
             Whether to save the modified files (default: False)
         """
         
+        # Validate the whole collection before downloading or writing any files.
+        futyear = params.get('futyear', 2050)
+        validate_future_year(futyear, self.max_future_year)
+        params = params.copy()
+
         # Set output directory if saving is requested
         if saveflag is True:
             savedir = f"{self.data_directory}/{self.location}/f{self.obj_type}"
@@ -664,23 +698,9 @@ class epw_collection:
         else:
             print( f"CMIP6 files for {params['model']} already exist locally. Proceeding with future shift..." )
             
-        # Calculate yearsShift for 'amy' files
-        if self.obj_type == 'amy':
-            yearsShift    = params.get( 'futyear', 2050 ) - round( sum( self.amy_years ) / len( self.amy_years ) )
-            print(f"Calculated yearsShift = {yearsShift} based on average year of current AMY files and futyear parameter.")
-            # Check that the yearsShift would not bring any of the current amy_years beyond 2100; if so, adjust
-            max_future_year = max( self.amy_years ) + yearsShift
-            if max_future_year > 2100:
-                yearsShift = 2100 - max( self.amy_years )
-                print( f"Adjusted yearsShift t{yearsShift} to avoid exceeding year 2100." )
-        
-        # Loop over all files and generate future shifted versions
-        future_files  = []
-        for epwfile in self.files:
-            if self.obj_type == 'amy':
-                params['futyear'] = epwfile.avgYear + yearsShift
-            else:
-                params['futyear'] = params.get( 'futyear', 2050 )
+        future_files = []
+        for epwfile, offset in zip(self.files, self._future_offsets()):
+            params['futyear'] = futyear + offset
             future_files.append( epwfile.with_futureShift( f"{self.data_directory}/cmip6", params, savedir = savedir ) )
         
         # Set attributes for the new collection
