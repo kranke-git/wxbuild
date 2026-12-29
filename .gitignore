@@ -4,3 +4,13 @@ __pycache__/
 /.venv/
 .DS_Store
 */*.png
+
+# Generated pattern scaling figures, downloads and analysis outputs
+/pattern_scaling/**/*.png
+/pattern_scaling/**/*.pdf
+/pattern_scaling/**/*.zip
+/pattern_scaling/**/*_scatter_*.html
+/pattern_scaling/**/*_scatter_*.csv
+/pattern_scaling/cmip6_*.csv
+/pattern_scaling/comparison_*.csv
+/pattern_scaling/*.csv.part
